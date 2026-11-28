@@ -159,6 +159,26 @@ To guarantee zero system drag, the entire engine is written in **Rust** using lo
 
 ---
 
+## 🧪 Engineering Standards & Releases
+
+### What's New in v1.2.0 (Stability, Native OCR, Startup & Multi-Monitor)
+
+Version 1.2.0 introduces native Windows platform enhancements, rock-solid event loop architecture, and zero-token offline capabilities:
+
+* **Single Persistent Main-Thread Window**: Uses a unified `eframe`/`winit` event loop on the main thread that initializes hidden at startup. Switching between the full-screen transparent **Overlay Mode** and the Fluent **Settings Mode** happens via context wakeups and `ViewportCommand::Visible(true)`—eliminating secondary event loop crashes and OpenGL/ANGLE driver recreation failures on Windows 11.
+* **Offline Native Windows OCR (`Windows.Media.Ocr`)**: Integrates Windows' built-in OCR engine for high-speed offline text extraction directly from selected clips and rectangular screen regions.
+  * **"📋 Copy Text (OCR)"**: Instant action badge on clips to extract text from images, videos, or locked documents without cloud API calls.
+  * **"Send OCR Text Only (Save Tokens)"**: Prompt bar toggle that converts cropped images into extracted text before sending to LLM providers, saving bandwidth and tokens.
+* **Single-Instance Mutex & Clean Activation**: Acquires `Global\MagicCursorSingleInstanceMutex` on launch. Launching a second instance automatically signals the running instance to open its Settings window and cleanly exits without hotkey collisions.
+* **Launch at Windows Startup**: Direct integration with `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`MagicCursor`), toggleable directly from the Settings UI.
+* **Per-Monitor V2 DPI & Multi-Monitor Virtual Desktop**: Enforces `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` and captures across the entire virtual screen (`SM_XVIRTUALSCREEN`, `SM_YVIRTUALSCREEN`, `SM_CXVIRTUALSCREEN`, `SM_CYVIRTUALSCREEN`), mapping cursor coordinates accurately across mixed-scaling setups (100%, 125%, 150%).
+* **Custom Quick-Action Chips**: Customize prompt chips directly in `config.toml` or the Settings UI (defaults: `⚡ Summarize`, `💻 Explain Code`, `📊 Extract Table`, `🎯 Action Items`).
+* **Local Note History (`history.json`)**: Automatically saves the last 20 AI responses to `%APPDATA%\MagicCursor\history.json`, accessible via a slide-out **"🕒 History"** drawer in the overlay.
+* **Structured Diagnostic File Logging**: Logs diagnostic events to `%APPDATA%\MagicCursor\magic-cursor.log` with automatic 1 MB log rotation, with quick **"Open Log File"** buttons in both the Settings GUI and system tray menu.
+* **Automated CI/CD Dual-Release Pipeline**: Workflows updated to `actions/checkout@v5` and `actions/cache@v5`. When a `v*` tag is pushed, GitHub Releases publishes portable zip/exe distributions, and if an `NPM_TOKEN` repository secret is configured, an automated `publish-npm` job publishes `@its-jani/magic-cursor` directly to npm.
+
+---
+
 ## 🧪 Engineering Standards (v1.1.0)
 
 Version 1.1.0 is a full pass over the codebase against the
@@ -324,6 +344,10 @@ magic-cursor/
 ├── config.example.toml          # Example configuration shipped in releases
 ├── src/                         # Rust Core Application
 │   ├── main.rs                  # Entry point, Win32 event loop & tray management
+│   ├── history.rs               # Local response history (last 20 answers in history.json)
+│   ├── logging.rs               # Structured file logging & 1MB rotation
+│   ├── single_instance.rs       # Single-instance Win32 mutex & IPC activation
+│   ├── startup.rs               # Windows startup integration (HKCU Run key)
 │   ├── hooks/
 │   │   ├── mod.rs               # Hooks module exports
 │   │   └── mouse_keyboard.rs    # Low-level Win32 mouse wiggle & hotkey hooks
@@ -332,7 +356,8 @@ magic-cursor/
 │   │   └── dxgi.rs              # High-performance DXGI screen capture engine
 │   ├── automation/
 │   │   ├── mod.rs               # Automation module exports
-│   │   └── accessibility.rs     # Windows UI Automation element extractor & REA MCP bridge
+│   │   ├── accessibility.rs     # Windows UI Automation element extractor & REA MCP bridge
+│   │   └── ocr.rs               # Offline Windows.Media.Ocr engine integration
 │   ├── ai/
 │   │   ├── mod.rs               # AI module exports
 │   │   ├── client.rs            # Async multi-provider LLM API client (reqwest)
@@ -343,7 +368,9 @@ magic-cursor/
 │   │   └── anthropic.rs         # Anthropic Claude Messages SSE handler
 │   └── ui/
 │       ├── mod.rs               # UI module exports
-│       ├── overlay.rs           # Fluent overlay UI (egui glow hardware-accelerated)
+│       ├── overlay.rs           # Fluent overlay UI & History drawer
+│       ├── settings.rs          # Settings card UI (API keys, startup, custom chips)
+│       ├── shell.rs             # Persistent main-thread window & event loop mode switcher
 │       ├── theme.rs             # Windows 11 Fluent Design theme tokens
 │       └── markdown.rs          # Real-time streaming markdown renderer
 ├── bin/
