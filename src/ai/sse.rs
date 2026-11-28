@@ -125,12 +125,7 @@ where
     F: FnMut(&str) -> SsePayload,
 {
     match on_data(payload) {
-        SsePayload::Text(text) => {
-            if tx.send(StreamChunk::Token(text)).await.is_err() {
-                return false;
-            }
-            true
-        }
+        SsePayload::Text(text) => tx.send(StreamChunk::Token(text)).await.is_ok(),
         SsePayload::Done => {
             let _ = tx.send(StreamChunk::Done).await;
             false

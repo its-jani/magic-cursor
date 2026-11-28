@@ -1,12 +1,17 @@
-//! The full-screen overlay: hotspot rendering, crop selection, the tray, and
-//! the floating AI panel.
+//! The overlay mode: hotspot rendering, crop selection, the clip tray, offline
+//! OCR actions, the response history drawer, and the floating AI panel.
+//!
+//! The overlay is a *mode* of the single persistent window owned by
+//! [`super::shell`], not a window of its own: the OpenGL context is created once
+//! at startup, and closing the overlay only hides it again.
 
+use std::sync::mpsc::{channel, Receiver as StdReceiver, TryRecvError};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use egui::{
     vec2, Align, Align2, Color32, CornerRadius, FontId, Frame, Key, Layout, Pos2, Rect, RichText,
-    ScrollArea, Stroke, StrokeKind, TextEdit, Ui, ViewportBuilder, ViewportCommand,
+    ScrollArea, Stroke, StrokeKind, TextEdit, Ui,
 };
 use tokio::sync::mpsc::Receiver;
 use tokio::task::JoinHandle;
@@ -14,9 +19,10 @@ use tokio::task::JoinHandle;
 use super::markdown;
 use super::theme;
 use crate::ai::{AiClient, MultiSelectionContext, SelectedClip, StreamChunk, MAX_TRAY_CLIPS};
-use crate::automation::DetectedHotspot;
-use crate::capture::{CapturedFrame, VirtualScreen};
-use crate::config::Config;
+use crate::automation::{recognize_frame, recognize_png_base64, DetectedHotspot, OcrError};
+use crate::capture::{CapturedFrame, MonitorBounds};
+use crate::config::{Config, QuickActionChip};
+use crate::history::{self, HistoryEntry};
 
 // ---------------------------------------------------------------------------
 // Layout constants
@@ -73,6 +79,18 @@ const RESPONSE_MAX_HEIGHT: f32 = 180.0;
 /// Length of the corner brackets drawn around the selection.
 const BRACKET_LENGTH: f32 = 10.0;
 
+/// Width of the history drawer.
+const HISTORY_DRAWER_WIDTH: f32 = 300.0;
+/// Gap between the history drawer and the panel.
+const HISTORY_DRAWER_GAP: f32 = 12.0;
+/// Height limit of the history list.
+const HISTORY_DRAWER_MAX_HEIGHT: f32 = 380.0;
+/// Characters of a saved prompt shown in the drawer.
+const HISTORY_PROMPT_CHARS: usize = 46;
+
+/// Poll interval while a background OCR job is running.
+const OCR_POLL_INTERVAL: Duration = Duration::from_millis(80);
+
 // ---------------------------------------------------------------------------
 // Draft persistence
 // ---------------------------------------------------------------------------
@@ -86,7 +104,7 @@ pub struct DraftState {
     pub tray: Vec<SelectedClip>,
 }
 
-/// The single saved draft, shared across overlay windows.
+/// The single saved draft, shared across overlay invocations.
 static GLOBAL_DRAFT: Mutex<Option<DraftState>> = Mutex::new(None);
 
 /// Returns a copy of the saved draft, if one exists.
@@ -126,8 +144,10 @@ pub struct OverlayRequest {
     pub frame: Option<CapturedFrame>,
     /// Hotspots detected under the cursor.
     pub hotspots: Vec<DetectedHotspot>,
-    /// Cursor position that triggered the overlay.
+    /// Cursor position that triggered the overlay, in virtual-screen pixels.
     pub cursor: (i32, i32),
+    /// Monitor the overlay is drawn on, in physical pixels.
+    pub bounds: MonitorBounds,
     /// Shared HTTP client for the AI panel.
     pub ai_client: AiClient,
 }
@@ -143,8 +163,8 @@ struct CanvasInput {
 
 /// Result of one frame of panel interaction, applied after the UI closure ends.
 ///
-/// Each field is one independent button in the panel action bar, so the group of
-/// flags mirrors the UI rather than a single mode.
+/// Each field is one independent button in the panel, so the group of flags
+/// mirrors the UI rather than a single mode.
 #[expect(
     clippy::struct_excessive_bools,
     reason = "each flag is a distinct one-shot button click, not a mode switch"
@@ -155,18 +175,51 @@ struct PanelActions {
     cancel: bool,
     copy_response: bool,
     copy_context: bool,
-    preset: Option<&'static str>,
+    copy_ocr: bool,
+    preset: Option<String>,
+}
+
+/// Result of one frame of history-drawer interaction.
+#[derive(Debug, Default)]
+struct HistoryActions {
+    load: Option<usize>,
+    copy: Option<usize>,
+    clear: bool,
+    close: bool,
+}
+
+/// What an OCR job should read.
+#[derive(Debug, Clone)]
+enum OcrTarget {
+    /// A rectangle inside the captured monitor frame.
+    Region {
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    },
+    /// A tray clip that only exists as a PNG.
+    Clip { base64_png: String },
 }
 
 /// The overlay window state.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "streaming, OCR, history, draft and close are independent one-shot states"
+)]
 #[derive(Debug)]
 pub struct OverlayApp {
     config: Config,
     captured_frame: Option<CapturedFrame>,
     hotspots: Vec<DetectedHotspot>,
     ai_client: AiClient,
+    chips: Vec<QuickActionChip>,
 
-    virt_origin: Pos2,
+    /// Top-left corner of the window in virtual-screen physical pixels.
+    origin: Pos2,
+    /// Physical pixels per logical point for the monitor under the cursor.
+    scale: f32,
+
     hovered_hotspot: Option<usize>,
     selected_hotspot: Option<usize>,
     drag_box_start: Option<Pos2>,
@@ -179,28 +232,43 @@ pub struct OverlayApp {
     panel_pos: Pos2,
     prompt_input: String,
     response_text: String,
+    last_prompt: String,
     is_streaming: bool,
     status_message: Option<String>,
     stream_rx: Option<Receiver<StreamChunk>>,
     stream_task: Option<JoinHandle<()>>,
 
+    ocr_only: bool,
+    ocr_copy_rx: Option<StdReceiver<Result<String, OcrError>>>,
+    ocr_send_rx: Option<StdReceiver<Result<MultiSelectionContext, String>>>,
+    pending_prompt: Option<String>,
+
+    history_entries: Vec<HistoryEntry>,
+    show_history: bool,
+
     toast: Option<(String, Instant)>,
     has_restored_draft: bool,
     initial_focus_done: bool,
+    close_requested: bool,
 }
 
 impl OverlayApp {
     /// Creates the overlay state and pre-selects the hotspot under the cursor.
     pub fn new(request: OverlayRequest) -> Self {
-        let origin = VirtualScreen::current();
+        let origin = Pos2::new(request.bounds.x as f32, request.bounds.y as f32);
+        let scale = request.bounds.scale.max(1.0);
+        let chips = request.config.quick_actions.active_chips();
 
         let mut app = Self {
             config: request.config,
             captured_frame: request.frame,
             hotspots: request.hotspots,
             ai_client: request.ai_client,
+            chips,
 
-            virt_origin: Pos2::new(origin.x as f32, origin.y as f32),
+            origin,
+            scale,
+
             hovered_hotspot: None,
             selected_hotspot: None,
             drag_box_start: None,
@@ -211,21 +279,31 @@ impl OverlayApp {
             tray: MultiSelectionContext::default(),
 
             panel_pos: Pos2::new(
-                (request.cursor.0 as f32 - origin.x as f32 + PANEL_CURSOR_OFFSET.x)
+                ((request.cursor.0 as f32 - origin.x) / scale + PANEL_CURSOR_OFFSET.x)
                     .max(PANEL_SCREEN_MARGIN),
-                (request.cursor.1 as f32 - origin.y as f32 + PANEL_CURSOR_OFFSET.y)
+                ((request.cursor.1 as f32 - origin.y) / scale + PANEL_CURSOR_OFFSET.y)
                     .max(PANEL_SCREEN_MARGIN),
             ),
             prompt_input: String::new(),
             response_text: String::new(),
+            last_prompt: String::new(),
             is_streaming: false,
             status_message: None,
             stream_rx: None,
             stream_task: None,
 
+            ocr_only: false,
+            ocr_copy_rx: None,
+            ocr_send_rx: None,
+            pending_prompt: None,
+
+            history_entries: Vec::new(),
+            show_history: false,
+
             toast: None,
             has_restored_draft: false,
             initial_focus_done: false,
+            close_requested: false,
         };
 
         if let Some(index) = app.hotspot_under(request.cursor) {
@@ -235,6 +313,43 @@ impl OverlayApp {
         }
 
         app
+    }
+
+    /// Draws one frame, returning `true` when the user asked to close.
+    pub fn ui(&mut self, ctx: &egui::Context) -> bool {
+        self.scale = ctx.pixels_per_point().max(0.5);
+        self.advance_spring(ctx);
+        self.drain_stream(ctx);
+        self.drain_ocr(ctx);
+
+        if ctx.input(|input| input.key_pressed(Key::Escape)) {
+            self.persist_draft();
+            return true;
+        }
+
+        let screen = ctx.screen_rect();
+        self.clamp_panel(screen);
+
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(Color32::from_rgba_unmultiplied(10, 12, 18, 170)))
+            .show(ctx, |ui| {
+                let input = CanvasInput {
+                    pointer: ui.input(|i| i.pointer.hover_pos()),
+                    clicked: ui.input(|i| i.pointer.primary_clicked()),
+                    down: ui.input(|i| i.pointer.primary_down()),
+                    ctrl: ui.input(|i| i.modifiers.ctrl),
+                };
+
+                self.render_hotspots(ui);
+                self.handle_canvas_interaction(&input);
+                self.render_crop_box(ui);
+                self.render_multi_select_tray(ui);
+                self.render_notetaker_panel(ui);
+                self.render_history_drawer(ui);
+                self.render_toast(ui, screen);
+            });
+
+        self.close_requested
     }
 
     /// Returns the index of the first hotspot containing `position`.
@@ -276,6 +391,14 @@ impl OverlayApp {
             PANEL_SCREEN_MARGIN,
             (screen.max.y - height - TRAY_BOTTOM_MARGIN).max(PANEL_SCREEN_MARGIN),
         );
+    }
+
+    /// Converts a virtual-screen pixel offset into a point inside this window.
+    fn to_local(&self, x: i32, y: i32) -> Pos2 {
+        Pos2::new(
+            (x as f32 - self.origin.x) / self.scale,
+            (y as f32 - self.origin.y) / self.scale,
+        )
     }
 
     /// Builds the tray clip for a hotspot, preferring a cropped screenshot.
@@ -329,17 +452,14 @@ impl OverlayApp {
 
     /// Crops `rect` out of the captured frame and adds it to the tray.
     fn push_custom_crop_to_tray(&mut self, rect: Rect) {
-        let x = (rect.min.x + self.virt_origin.x) as i32;
-        let y = (rect.min.y + self.virt_origin.y) as i32;
-        let width = rect.width().max(1.0) as u32;
-        let height = rect.height().max(1.0) as u32;
+        let (x, y, width, height) = self.local_rect_to_pixels(rect);
         let title = format!("Crop {width}x{height} px");
 
         let clip = self
             .captured_frame
             .as_ref()
             .and_then(|frame| frame.crop(x, y, width, height))
-            .and_then(super::super::capture::dxgi::CapturedFrame::into_base64_png)
+            .and_then(CapturedFrame::into_base64_png)
             .map(|base64_png| SelectedClip::Image {
                 title: title.clone(),
                 width,
@@ -359,6 +479,16 @@ impl OverlayApp {
         }
     }
 
+    /// Converts a rectangle in logical points into virtual-screen pixels.
+    fn local_rect_to_pixels(&self, rect: Rect) -> (i32, i32, u32, u32) {
+        let x = (rect.min.x * self.scale + self.origin.x) as i32;
+        let y = (rect.min.y * self.scale + self.origin.y) as i32;
+        let width = (rect.width() * self.scale).max(1.0) as u32;
+        let height = (rect.height() * self.scale).max(1.0) as u32;
+
+        (x, y, width, height)
+    }
+
     /// Adds whatever the user currently has selected to the tray.
     fn add_current_selection_to_tray(&mut self) {
         if let Some(index) = self.selected_hotspot {
@@ -370,7 +500,105 @@ impl OverlayApp {
         }
     }
 
-    /// Starts a streaming request for the current prompt and tray.
+    /// Returns the physical rectangle of the current selection.
+    fn selected_region(&self) -> Option<(i32, i32, u32, u32)> {
+        if let Some(hotspot) = self
+            .selected_hotspot
+            .and_then(|index| self.hotspots.get(index))
+        {
+            return Some((
+                hotspot.x,
+                hotspot.y,
+                u32::try_from(hotspot.width.max(1)).unwrap_or(1),
+                u32::try_from(hotspot.height.max(1)).unwrap_or(1),
+            ));
+        }
+
+        self.custom_crop_rect
+            .map(|rect| self.local_rect_to_pixels(rect))
+    }
+
+    /// Returns the newest image clip in the tray, as a PNG target.
+    fn newest_image_clip(&self) -> Option<&SelectedClip> {
+        self.tray
+            .items
+            .iter()
+            .rev()
+            .find(|clip| matches!(clip, SelectedClip::Image { .. }))
+    }
+
+    /// Starts an offline OCR job that copies its result to the clipboard.
+    fn start_ocr_copy(&mut self) {
+        if self.ocr_copy_rx.is_some() {
+            self.set_toast("Still reading the previous region…");
+            return;
+        }
+
+        let target = match self.selected_region() {
+            Some((x, y, width, height)) => OcrTarget::Region {
+                x,
+                y,
+                width,
+                height,
+            },
+            None => {
+                if let Some(SelectedClip::Image { base64_png, .. }) = self.newest_image_clip() {
+                    OcrTarget::Clip {
+                        base64_png: base64_png.clone(),
+                    }
+                } else {
+                    self.set_toast("Select an element or draw a region to read text");
+                    return;
+                }
+            }
+        };
+
+        let frame = self.captured_frame.clone();
+        let (tx, rx) = channel();
+        let spawned = std::thread::Builder::new()
+            .name("magic-cursor-ocr".to_string())
+            .spawn(move || {
+                let _ = tx.send(run_ocr(frame, target));
+            });
+
+        match spawned {
+            Ok(_) => {
+                self.ocr_copy_rx = Some(rx);
+                self.set_toast("Reading text with Windows OCR…");
+            }
+            Err(err) => self.set_toast(&format!("OCR thread failed: {err}")),
+        }
+    }
+
+    /// Starts a request that replaces every image clip with its OCR text.
+    fn start_ocr_send(&mut self, prompt: String) {
+        let context = self.tray.clone();
+        let app_context = context.app_context.clone();
+        let (tx, rx) = channel();
+
+        let spawned = std::thread::Builder::new()
+            .name("magic-cursor-ocr-send".to_string())
+            .spawn(move || {
+                let result = ocr_context(context.items);
+                let _ = tx.send(result.map(|items| MultiSelectionContext { items, app_context }));
+            });
+
+        match spawned {
+            Ok(_) => {
+                self.ocr_send_rx = Some(rx);
+                self.pending_prompt = Some(prompt);
+                self.is_streaming = true;
+                self.status_message = Some("Extracting text with Windows OCR…".to_string());
+                self.response_text.clear();
+            }
+            Err(err) => {
+                self.status_message = Some(format!("OCR thread failed: {err}"));
+                self.is_streaming = false;
+            }
+        }
+    }
+
+    /// Starts sending the current prompt and tray to the model.
     fn send_query(&mut self) {
         let prompt = self.prompt_input.trim().to_string();
         if prompt.is_empty() && self.tray.is_empty() {
@@ -384,7 +612,24 @@ impl OverlayApp {
         self.response_text.clear();
         self.is_streaming = true;
         self.status_message = Some("Generating response...".to_string());
+        self.attach_hotspot_context();
 
+        if self.ocr_only
+            && self
+                .tray
+                .items
+                .iter()
+                .any(|clip| matches!(clip, SelectedClip::Image { .. }))
+        {
+            self.start_ocr_send(prompt);
+            return;
+        }
+
+        self.start_stream(prompt, self.tray.clone());
+    }
+
+    /// Adds the selected element's REA metadata to the outgoing context.
+    fn attach_hotspot_context(&mut self) {
         if let Some(hotspot) = self
             .selected_hotspot
             .and_then(|index| self.hotspots.get(index))
@@ -396,13 +641,18 @@ impl OverlayApp {
                 ));
             }
         }
+    }
 
+    /// Starts the provider stream for `prompt` and `context`.
+    fn start_stream(&mut self, prompt: String, context: MultiSelectionContext) {
+        self.last_prompt.clone_from(&prompt);
         let (receiver, handle) =
             self.ai_client
-                .start_stream(self.config.api.clone(), prompt, self.tray.clone());
+                .start_stream(self.config.api.clone(), prompt, context);
 
         self.stream_rx = Some(receiver);
         self.stream_task = Some(handle);
+        self.is_streaming = true;
     }
 
     /// Aborts the running request and reports it as cancelled.
@@ -411,6 +661,8 @@ impl OverlayApp {
             task.abort();
         }
         self.stream_rx = None;
+        self.ocr_send_rx = None;
+        self.pending_prompt = None;
         self.is_streaming = false;
         self.status_message = Some("Cancelled.".to_string());
     }
@@ -458,16 +710,14 @@ impl OverlayApp {
             match chunk {
                 StreamChunk::Token(token) => self.response_text.push_str(&token),
                 StreamChunk::Done => {
-                    self.is_streaming = false;
-                    self.status_message = None;
-                    self.stream_task = None;
-                    clear_draft();
+                    self.finish_stream();
                     break;
                 }
                 StreamChunk::Error(error) => {
                     self.is_streaming = false;
                     self.status_message = Some(format!("Error: {error}"));
                     self.stream_task = None;
+                    crate::logging::error(format_args!("assistant stream failed: {error}"));
                     break;
                 }
             }
@@ -477,57 +727,102 @@ impl OverlayApp {
             ctx.request_repaint();
         }
     }
-}
 
-impl eframe::App for OverlayApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        theme::apply(ctx);
-        self.advance_spring(ctx);
-        self.drain_stream(ctx);
+    /// Stores the finished answer in the local history and resets the UI state.
+    fn finish_stream(&mut self) {
+        self.is_streaming = false;
+        self.status_message = None;
+        self.stream_task = None;
+        self.stream_rx = None;
+        clear_draft();
 
-        if ctx.input(|input| input.key_pressed(Key::Escape)) {
-            self.persist_draft();
-            ctx.send_viewport_cmd(ViewportCommand::Close);
+        let model = self.config.api.model.clone();
+        self.history_entries = history::record(&self.last_prompt, &model, &self.response_text);
+    }
+
+    /// Drains a finished OCR job without blocking the frame.
+    fn drain_ocr(&mut self, ctx: &egui::Context) {
+        self.drain_ocr_copy(ctx);
+        self.drain_ocr_send(ctx);
+    }
+
+    /// Polls the "copy the text" OCR job.
+    fn drain_ocr_copy(&mut self, ctx: &egui::Context) {
+        let Some(receiver) = self.ocr_copy_rx.take() else {
             return;
+        };
+
+        match receiver.try_recv() {
+            Ok(Ok(text)) => {
+                let characters = text.chars().count();
+                let copied = copy_text(&text);
+                self.set_toast(&if copied {
+                    format!("📋 OCR copied {characters} characters")
+                } else {
+                    format!("OCR read {characters} characters, but the clipboard is busy")
+                });
+            }
+            Ok(Err(err)) => self.set_toast(&format!("OCR: {err}")),
+            Err(TryRecvError::Empty) => {
+                self.ocr_copy_rx = Some(receiver);
+                ctx.request_repaint_after(OCR_POLL_INTERVAL);
+            }
+            Err(TryRecvError::Disconnected) => self.set_toast("OCR stopped unexpectedly"),
         }
+    }
 
-        let screen = ctx.screen_rect();
-        self.clamp_panel(screen);
+    /// Polls the "send text instead of images" OCR job.
+    fn drain_ocr_send(&mut self, ctx: &egui::Context) {
+        let Some(receiver) = self.ocr_send_rx.take() else {
+            return;
+        };
 
-        egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(Color32::from_rgba_unmultiplied(10, 12, 18, 170)))
-            .show(ctx, |ui| {
-                let input = CanvasInput {
-                    pointer: ui.input(|i| i.pointer.hover_pos()),
-                    clicked: ui.input(|i| i.pointer.primary_clicked()),
-                    down: ui.input(|i| i.pointer.primary_down()),
-                    ctrl: ui.input(|i| i.modifiers.ctrl),
-                };
+        let Some(prompt) = self.pending_prompt.clone() else {
+            return;
+        };
 
-                self.render_hotspots(ui);
-                self.handle_canvas_interaction(&input);
-                self.render_crop_box(ui);
-                self.render_multi_select_tray(ui);
-                self.render_notetaker_panel(ui);
-                self.render_toast(ui, screen);
-            });
+        match receiver.try_recv() {
+            Ok(Ok(context)) => {
+                self.pending_prompt = None;
+                self.start_stream(prompt, context);
+            }
+            Ok(Err(error)) => {
+                // Falling back to the images keeps the request usable; the user is
+                // told why the token-saving path was skipped.
+                self.pending_prompt = None;
+                self.status_message = Some(format!("OCR unavailable ({error}); sending images."));
+                self.start_stream(prompt, self.tray.clone());
+            }
+            Err(TryRecvError::Empty) => {
+                self.ocr_send_rx = Some(receiver);
+                ctx.request_repaint_after(OCR_POLL_INTERVAL);
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.pending_prompt = None;
+                self.is_streaming = false;
+                self.status_message = Some("OCR stopped unexpectedly.".to_string());
+            }
+        }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Canvas rendering
+// ---------------------------------------------------------------------------
 
 impl OverlayApp {
     /// Draws every detected hotspot, highlighting the hovered and selected ones.
     fn render_hotspots(&mut self, ui: &mut Ui) {
-        let painter = ui.painter();
         let cursor_pos = ui.input(|i| i.pointer.hover_pos());
         let mut hovered = None;
 
         for (index, hotspot) in self.hotspots.iter().enumerate() {
             let rect = Rect::from_min_size(
-                Pos2::new(
-                    hotspot.x as f32 - self.virt_origin.x,
-                    hotspot.y as f32 - self.virt_origin.y,
+                self.to_local(hotspot.x, hotspot.y),
+                vec2(
+                    hotspot.width as f32 / self.scale,
+                    hotspot.height as f32 / self.scale,
                 ),
-                vec2(hotspot.width as f32, hotspot.height as f32),
             );
 
             let is_hovered = cursor_pos.is_some_and(|position| rect.contains(position));
@@ -540,7 +835,7 @@ impl OverlayApp {
             } else if is_hovered {
                 Self::paint_hover(ui, rect, hotspot);
             } else {
-                painter.rect_stroke(
+                ui.painter().rect_stroke(
                     rect,
                     CornerRadius::same(4),
                     Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(100, 116, 139, 40)),
@@ -583,7 +878,7 @@ impl OverlayApp {
         }
     }
 
-    /// Draws the hover frame and its label badge.
+    /// Draws the hover frame and its accessibility label.
     fn paint_hover(ui: &Ui, rect: Rect, hotspot: &DetectedHotspot) {
         let painter = ui.painter();
 
@@ -690,7 +985,11 @@ impl OverlayApp {
             StrokeKind::Middle,
         );
 
-        let dimensions = format!("{} × {} px", rect.width() as i32, rect.height() as i32);
+        let dimensions = format!(
+            "{} × {} px",
+            (rect.width() * self.scale).round() as i32,
+            (rect.height() * self.scale).round() as i32
+        );
         let label_position = rect.right_bottom() + vec2(8.0, -18.0);
         let label_size = vec2(dimensions.chars().count() as f32 * 7.5 + 14.0, 20.0);
 
@@ -742,7 +1041,13 @@ impl OverlayApp {
             Color32::WHITE,
         );
     }
+}
 
+// ---------------------------------------------------------------------------
+// Panel rendering
+// ---------------------------------------------------------------------------
+
+impl OverlayApp {
     /// Draws the clip dock along the bottom edge.
     fn render_multi_select_tray(&mut self, ui: &mut Ui) {
         let screen = ui.ctx().screen_rect();
@@ -782,7 +1087,7 @@ impl OverlayApp {
                         if self.tray.is_empty() {
                             ui.label(
                                 RichText::new(
-                                    "Hold Ctrl while clicking or draw box to collect clips",
+                                    "Hold Ctrl while clicking or draw a box to collect clips",
                                 )
                                 .font(FontId::proportional(11.5))
                                 .color(theme::TEXT_MUTED),
@@ -843,7 +1148,7 @@ impl OverlayApp {
         self.apply_panel_actions(&actions);
     }
 
-    /// Draws the draggable header with the model badge and close button.
+    /// Draws the draggable header with the model badge, history and close buttons.
     fn render_panel_header(&mut self, ui: &mut Ui) {
         let header = ui.horizontal(|ui| {
             ui.label(
@@ -873,10 +1178,22 @@ impl OverlayApp {
                 );
             }
 
+            let history_label = if self.show_history {
+                "🕒 Hide History"
+            } else {
+                "🕒 History"
+            };
+            if ui.small_button(history_label).clicked() {
+                self.show_history = !self.show_history;
+                if self.show_history {
+                    self.history_entries = history::load();
+                }
+            }
+
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button(RichText::new("✕").size(14.0)).clicked() {
                     self.persist_draft();
-                    ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                    self.close_requested = true;
                 }
             });
         });
@@ -886,23 +1203,24 @@ impl OverlayApp {
         }
     }
 
-    /// Draws the selection summary and its two clip actions.
+    /// Draws the selection summary and the clip, crop, and OCR actions.
     fn render_context_bar(&mut self, ui: &mut Ui, actions: &mut PanelActions) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(self.selection_summary())
                     .font(FontId::proportional(11.5))
                     .color(theme::TEXT_MUTED),
             );
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("➕ Add to Tray").clicked() {
-                    self.add_current_selection_to_tray();
-                }
-                if ui.small_button("📋 Copy Clip").clicked() {
-                    actions.copy_context = true;
-                }
-            });
+            if ui.small_button("📋 Copy Text (OCR)").clicked() {
+                actions.copy_ocr = true;
+            }
+            if ui.small_button("📋 Copy Clip").clicked() {
+                actions.copy_context = true;
+            }
+            if ui.small_button("➕ Add to Tray").clicked() {
+                self.add_current_selection_to_tray();
+            }
         });
     }
 
@@ -922,8 +1240,10 @@ impl OverlayApp {
         "🔍 Ready: Select elements or draw a crop region".to_string()
     }
 
-    /// Draws the draft chip and the quick-action presets.
+    /// Draws the draft chip and the configured quick-action chips.
     fn render_quick_actions(&mut self, ui: &mut Ui, has_draft: bool, actions: &mut PanelActions) {
+        let chips = self.chips.clone();
+
         ui.horizontal_wrapped(|ui| {
             if has_draft
                 && ui
@@ -942,15 +1262,15 @@ impl OverlayApp {
                 }
             }
 
-            for preset in PRESETS {
-                if ui.button(preset.label).clicked() {
-                    actions.preset = Some(preset.prompt);
+            for chip in &chips {
+                if ui.button(&chip.label).clicked() {
+                    actions.preset = Some(chip.prompt.clone());
                 }
             }
         });
     }
 
-    /// Draws the prompt editor and handles its keyboard shortcuts.
+    /// Draws the prompt editor and handles its keyboard shortcut.
     fn render_prompt_area(&mut self, ui: &mut Ui, actions: &mut PanelActions) {
         let editor = TextEdit::multiline(&mut self.prompt_input)
             .hint_text("Ask anything about this element or screen region... (Ctrl+Enter to Send)")
@@ -972,7 +1292,7 @@ impl OverlayApp {
         }
     }
 
-    /// Draws the send/cancel row and the response copy button.
+    /// Draws the send/cancel row, the OCR mode switch, and the copy button.
     fn render_action_bar(&mut self, ui: &mut Ui, actions: &mut PanelActions) {
         ui.horizontal(|ui| {
             if self.is_streaming {
@@ -1011,6 +1331,13 @@ impl OverlayApp {
                 });
             }
         });
+
+        ui.checkbox(
+            &mut self.ocr_only,
+            RichText::new("🔤 Send OCR text only (save tokens)")
+                .font(FontId::proportional(11.5))
+                .color(theme::TEXT_MUTED),
+        );
     }
 
     /// Draws the streaming markdown output area.
@@ -1027,10 +1354,137 @@ impl OverlayApp {
             .auto_shrink([false, false])
             .show(ui, |ui| markdown::render(ui, &self.response_text));
     }
+}
+
+// ---------------------------------------------------------------------------
+// History drawer
+// ---------------------------------------------------------------------------
+
+impl OverlayApp {
+    /// Draws the response history as a drawer beside the panel.
+    fn render_history_drawer(&mut self, ui: &mut Ui) {
+        if !self.show_history {
+            return;
+        }
+
+        let screen = ui.ctx().screen_rect();
+        let panel = self.panel_rect();
+        let width = HISTORY_DRAWER_WIDTH
+            .min(screen.width() - 2.0 * PANEL_SCREEN_MARGIN)
+            .max(TRAY_MIN_WIDTH * 0.5);
+        let height = panel.height().min(HISTORY_DRAWER_MAX_HEIGHT);
+
+        let x = if panel.center().x > screen.center().x {
+            panel.min.x - HISTORY_DRAWER_GAP - width
+        } else {
+            panel.max.x + HISTORY_DRAWER_GAP
+        };
+        let x = x.clamp(
+            PANEL_SCREEN_MARGIN,
+            (screen.max.x - width - PANEL_SCREEN_MARGIN).max(PANEL_SCREEN_MARGIN),
+        );
+        let y = panel
+            .min
+            .y
+            .min((screen.max.y - height - PANEL_SCREEN_MARGIN).max(PANEL_SCREEN_MARGIN));
+        let rect = Rect::from_min_size(Pos2::new(x, y), vec2(width, height));
+
+        let list_height = (height - 70.0).max(120.0);
+        let entries = &self.history_entries;
+        let mut actions = HistoryActions::default();
+
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
+            Frame::NONE
+                .fill(Color32::from_rgba_unmultiplied(18, 22, 31, 245))
+                .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    history_drawer_body(ui, entries, list_height, &mut actions);
+                });
+        });
+
+        self.apply_history_actions(&actions);
+    }
+
+    /// Applies the buttons clicked in the history drawer.
+    fn apply_history_actions(&mut self, actions: &HistoryActions) {
+        if actions.close {
+            self.show_history = false;
+        }
+
+        if let Some(index) = actions.load {
+            self.load_history_entry(index);
+        }
+
+        if let Some(index) = actions.copy {
+            if let Some(entry) = self.history_entries.get(index) {
+                let copied = copy_text(&entry.response);
+                self.report_copy(copied);
+            }
+        }
+
+        if actions.clear {
+            let cleared = history::clear();
+            self.history_entries.clear();
+            self.set_toast(if cleared {
+                "History cleared"
+            } else {
+                "The history file could not be rewritten"
+            });
+        }
+    }
+
+    /// Restores one saved answer into the panel.
+    fn load_history_entry(&mut self, index: usize) {
+        let Some(entry) = self.history_entries.get(index) else {
+            return;
+        };
+
+        self.prompt_input = entry.prompt.clone();
+        self.last_prompt = entry.prompt.clone();
+        self.response_text = entry.response.clone();
+        self.status_message = None;
+        self.initial_focus_done = true;
+        self.has_restored_draft = true;
+        let stamp = entry.display_timestamp();
+
+        self.set_toast(&format!("Loaded the answer saved at {stamp}"));
+    }
+
+    /// Copies the current selection summary to the clipboard.
+    fn copy_selection_summary(&mut self) {
+        let text = self
+            .selected_hotspot
+            .and_then(|index| self.hotspots.get(index))
+            .map(DetectedHotspot::summary)
+            .or_else(|| {
+                (!self.tray.is_empty()).then(|| {
+                    self.tray
+                        .items
+                        .iter()
+                        .map(SelectedClip::summary)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+            });
+
+        match text {
+            Some(text) => {
+                let copied = copy_text(&text);
+                self.report_copy(copied);
+            }
+            None => self.set_toast("Nothing selected to copy"),
+        }
+    }
 
     /// Applies the actions collected while drawing the panel.
     fn apply_panel_actions(&mut self, actions: &PanelActions) {
-        if let Some(preset) = actions.preset {
+        if actions.copy_ocr {
+            self.start_ocr_copy();
+        }
+
+        if let Some(preset) = actions.preset.as_deref() {
             self.prompt_input = preset.to_string();
             self.send_query();
             return;
@@ -1050,25 +1504,101 @@ impl OverlayApp {
         }
 
         if actions.copy_context {
-            if let Some(hotspot) = self
-                .selected_hotspot
-                .and_then(|index| self.hotspots.get(index))
-            {
-                let copied = copy_text(&hotspot.summary());
-                self.report_copy(copied);
-            } else if !self.tray.is_empty() {
-                let summary = self
-                    .tray
-                    .items
-                    .iter()
-                    .map(SelectedClip::summary)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let copied = copy_text(&summary);
-                self.report_copy(copied);
-            }
+            self.copy_selection_summary();
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Free helpers
+// ---------------------------------------------------------------------------
+
+/// Draws the header and list of the history drawer.
+fn history_drawer_body(
+    ui: &mut Ui,
+    entries: &[HistoryEntry],
+    list_height: f32,
+    actions: &mut HistoryActions,
+) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!(
+                "🕒 History ({}/{})",
+                entries.len(),
+                history::MAX_HISTORY_ENTRIES
+            ))
+            .font(FontId::proportional(12.5))
+            .strong()
+            .color(theme::ACCENT_CYAN),
+        );
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.small_button("✕").clicked() {
+                actions.close = true;
+            }
+            if !entries.is_empty() && ui.small_button("Clear").clicked() {
+                actions.clear = true;
+            }
+        });
+    });
+
+    ui.add_space(6.0);
+    ui.separator();
+
+    if entries.is_empty() {
+        ui.label(
+            RichText::new("No saved answers yet. Every finished reply is kept here, newest first.")
+                .font(FontId::proportional(11.5))
+                .color(theme::TEXT_MUTED),
+        );
+        return;
+    }
+
+    ScrollArea::vertical()
+        .max_height(list_height)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for (index, entry) in entries.iter().enumerate() {
+                history_entry_row(ui, index, entry, actions);
+            }
+        });
+}
+
+/// Draws one saved answer with its load and copy buttons.
+fn history_entry_row(
+    ui: &mut Ui,
+    index: usize,
+    entry: &HistoryEntry,
+    actions: &mut HistoryActions,
+) {
+    Frame::NONE
+        .fill(theme::BG_INPUT)
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(51, 65, 85)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(entry.display_timestamp())
+                    .font(FontId::monospace(10.0))
+                    .color(theme::TEXT_MUTED),
+            );
+            ui.label(
+                RichText::new(entry.prompt_preview(HISTORY_PROMPT_CHARS))
+                    .font(FontId::proportional(11.5))
+                    .color(theme::TEXT_PRIMARY),
+            );
+
+            ui.horizontal(|ui| {
+                if ui.small_button("↩ Load").clicked() {
+                    actions.load = Some(index);
+                }
+                if ui.small_button("📋 Copy").clicked() {
+                    actions.copy = Some(index);
+                }
+            });
+        });
+
+    ui.add_space(4.0);
 }
 
 /// Writes `text` to the system clipboard, returning whether it succeeded.
@@ -1078,32 +1608,78 @@ fn copy_text(text: &str) -> bool {
         .is_ok()
 }
 
-/// A quick-action chip: its button label and the prompt it sends.
-#[derive(Debug, Clone, Copy)]
-struct Preset {
-    label: &'static str,
-    prompt: &'static str,
+/// Reads the text of `target` with the offline Windows engine.
+fn run_ocr(frame: Option<CapturedFrame>, target: OcrTarget) -> Result<String, OcrError> {
+    match target {
+        OcrTarget::Clip { base64_png } => recognize_png_base64(&base64_png),
+        OcrTarget::Region {
+            x,
+            y,
+            width,
+            height,
+        } => {
+            let Some(frame) = frame else {
+                return Err(OcrError::Unavailable(
+                    "no screen capture is available".to_string(),
+                ));
+            };
+
+            let Some(region) = frame.crop(x, y, width, height) else {
+                return Err(OcrError::Decode(format!(
+                    "the {width}x{height} px region lies outside the captured monitor"
+                )));
+            };
+
+            recognize_frame(&region)
+        }
+    }
 }
 
-/// The quick-action chips offered above the prompt box.
-const PRESETS: [Preset; 4] = [
-    Preset {
-        label: "⚡ Summarize",
-        prompt: "Summarize this content concisely in clear bullet points.",
-    },
-    Preset {
-        label: "💻 Explain Code",
-        prompt: "Explain this code step-by-step and highlight any logic or security bugs.",
-    },
-    Preset {
-        label: "📊 Extract Table",
-        prompt: "Extract the structured table data from this into clean Markdown table format.",
-    },
-    Preset {
-        label: "🎯 Action Items",
-        prompt: "Extract all concrete action items and next steps from this context.",
-    },
-];
+/// Replaces image clips with their recognised text, keeping images on failure.
+fn ocr_context(items: Vec<SelectedClip>) -> Result<Vec<SelectedClip>, String> {
+    let mut converted = Vec::with_capacity(items.len());
+    let mut saw_image = false;
+    let mut recognised_any = false;
+    let mut last_error = None;
+
+    for clip in items {
+        match clip {
+            SelectedClip::Image {
+                title,
+                width,
+                height,
+                base64_png,
+            } => {
+                saw_image = true;
+                match recognize_png_base64(&base64_png) {
+                    Ok(text) => {
+                        recognised_any = true;
+                        converted.push(SelectedClip::Text {
+                            title: format!("{title} (OCR)"),
+                            content: text,
+                        });
+                    }
+                    Err(err) => {
+                        last_error = Some(err.to_string());
+                        converted.push(SelectedClip::Image {
+                            title,
+                            width,
+                            height,
+                            base64_png,
+                        });
+                    }
+                }
+            }
+            other @ SelectedClip::Text { .. } => converted.push(other),
+        }
+    }
+
+    if recognised_any || !saw_image {
+        Ok(converted)
+    } else {
+        Err(last_error.unwrap_or_else(|| "Windows OCR read no text".to_string()))
+    }
+}
 
 /// Draws one tray badge, returning whether its remove button was clicked.
 fn tray_badge(ui: &mut Ui, clip: &SelectedClip) -> bool {
@@ -1141,56 +1717,26 @@ fn tray_badge(ui: &mut Ui, clip: &SelectedClip) -> bool {
     removed
 }
 
-/// Opens the overlay window for one invocation.
-pub fn show_magic_overlay(request: OverlayRequest) {
-    let screen = VirtualScreen::current();
-
-    let viewport = ViewportBuilder::default()
-        .with_decorations(false)
-        .with_always_on_top()
-        .with_transparent(true)
-        .with_inner_size(vec2(screen.width as f32, screen.height as f32))
-        .with_position(Pos2::new(screen.x as f32, screen.y as f32))
-        .with_taskbar(false)
-        .with_active(true);
-
-    let options = eframe::NativeOptions {
-        viewport,
-        centered: false,
-        vsync: true,
-        ..eframe::NativeOptions::default()
-    };
-
-    if let Err(error) = eframe::run_native(
-        "Magic Cursor Overlay",
-        options,
-        Box::new(move |_cc| Ok(Box::new(OverlayApp::new(request)))),
-    ) {
-        eprintln!("[magic-cursor] overlay window failed: {error}");
-        // A windows-subsystem process has no console, so a fatal graphics
-        // failure (no OpenGL/D3D context, RDP session, blocked GPU) must be
-        // surfaced with a native message box instead of dying silently.
-        super::dialog::show_error(&format!(
-            "Magic Cursor could not open the overlay window.\n\n\
-             Graphics error: {error}\n\n\
-             This can happen on remote desktop sessions or when the GPU driver \
-             refuses a rendering context. The tray icon keeps working; try \
-             again after updating your graphics driver."
-        ));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn presets_are_distinct_and_non_empty() {
-        assert_eq!(PRESETS.len(), 4);
-        for preset in PRESETS {
-            assert_ne!(preset.label, "");
-            assert_ne!(preset.prompt, "");
+    fn default_chips_are_distinct_and_non_empty() {
+        let chips = Config::default().quick_actions.active_chips();
+
+        assert_eq!(chips.len(), 4, "four chips ship by default");
+        for chip in &chips {
+            assert!(!chip.label.trim().is_empty(), "a chip needs a label");
+            assert!(chip.is_usable(), "a chip needs a usable prompt");
         }
+    }
+
+    #[test]
+    fn an_empty_chip_list_falls_back_to_the_defaults() {
+        let config = crate::config::QuickActionsConfig { chips: Vec::new() };
+
+        assert_eq!(config.active_chips().len(), 4);
     }
 
     #[test]
@@ -1200,5 +1746,17 @@ mod tests {
 
         save_draft("   ".to_string(), Vec::new());
         assert!(get_saved_draft().is_none());
+    }
+
+    #[test]
+    fn ocr_keeps_text_clips_untouched() {
+        let items = vec![SelectedClip::Text {
+            title: "clip".to_string(),
+            content: "hello".to_string(),
+        }];
+
+        let converted = ocr_context(items.clone()).expect("text clips need no engine");
+
+        assert_eq!(converted, items);
     }
 }

@@ -47,3 +47,23 @@ crop_height = 400
 auto_capture_screen = true
 acrylic_blur = true
 dark_mode = true
+
+# Quick-action chips shown above the prompt box. Delete this section (or leave it
+# empty) to fall back to the four built-in chips: Summarize, Explain Code,
+# Extract Table, and Action Items. A chip whose prompt is shorter than 3
+# characters is ignored.
+[[quick_actions.chips]]
+label = "⚡ Summarize"
+prompt = "Summarize this content concisely in clear bullet points."
+
+[[quick_actions.chips]]
+label = "💻 Explain Code"
+prompt = "Explain this code step-by-step and highlight any logic or security bugs."
+
+[[quick_actions.chips]]
+label = "📊 Extract Table"
+prompt = "Extract the structured table data from this into clean Markdown table format."
+
+[[quick_actions.chips]]
+label = "🎯 Action Items"
+prompt = "Extract all concrete action items and next steps from this context."

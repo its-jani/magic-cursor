@@ -15,6 +15,9 @@ const APP_DIR_NAME: &str = "MagicCursor";
 /// File name of the configuration inside the application directory.
 const CONFIG_FILE_NAME: &str = "config.toml";
 
+/// Shortest prompt a quick-action chip may carry.
+const MIN_CHIP_PROMPT_CHARS: usize = 3;
+
 /// Which inputs open the overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -73,6 +76,62 @@ pub struct Config {
     /// Overlay geometry and visual effects.
     #[serde(default)]
     pub overlay: OverlayConfig,
+    /// User-editable quick-action chips.
+    #[serde(default)]
+    pub quick_actions: QuickActionsConfig,
+}
+
+/// One quick-action chip: the button label and the prompt it sends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickActionChip {
+    /// Text shown on the button, emoji included.
+    #[serde(default = "default_chip_label")]
+    pub label: String,
+    /// Prompt sent to the model when the chip is clicked.
+    #[serde(default)]
+    pub prompt: String,
+}
+
+impl QuickActionChip {
+    /// Creates a chip from its label and prompt.
+    pub fn new(label: &str, prompt: &str) -> Self {
+        Self {
+            label: label.to_string(),
+            prompt: prompt.to_string(),
+        }
+    }
+
+    /// Returns whether the chip can be shown and sent.
+    pub fn is_usable(&self) -> bool {
+        !self.prompt.trim().is_empty()
+            && self.prompt.trim().chars().count() >= MIN_CHIP_PROMPT_CHARS
+    }
+}
+
+/// The quick-action chips offered above the prompt box.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickActionsConfig {
+    /// Chips in display order; an empty list falls back to the defaults.
+    #[serde(default = "default_chips")]
+    pub chips: Vec<QuickActionChip>,
+}
+
+impl QuickActionsConfig {
+    /// Returns the configured chips, or the defaults when none are usable.
+    pub fn active_chips(&self) -> Vec<QuickActionChip> {
+        let usable: Vec<QuickActionChip> = self
+            .chips
+            .iter()
+            .filter(|chip| chip.is_usable())
+            .cloned()
+            .collect();
+
+        if usable.is_empty() {
+            default_chips()
+        } else {
+            usable
+        }
+    }
 }
 
 /// Activation triggers and their timing.
@@ -314,6 +373,32 @@ fn default_true() -> bool {
     true
 }
 
+fn default_chip_label() -> String {
+    "Quick action".to_string()
+}
+
+/// The chips every installation starts with.
+pub fn default_chips() -> Vec<QuickActionChip> {
+    vec![
+        QuickActionChip::new(
+            "⚡ Summarize",
+            "Summarize this content concisely in clear bullet points.",
+        ),
+        QuickActionChip::new(
+            "💻 Explain Code",
+            "Explain this code step-by-step and highlight any logic or security bugs.",
+        ),
+        QuickActionChip::new(
+            "📊 Extract Table",
+            "Extract the structured table data from this into clean Markdown table format.",
+        ),
+        QuickActionChip::new(
+            "🎯 Action Items",
+            "Extract all concrete action items and next steps from this context.",
+        ),
+    ]
+}
+
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
@@ -360,6 +445,14 @@ impl Default for OverlayConfig {
             auto_capture_screen: default_true(),
             acrylic_blur: default_true(),
             dark_mode: default_true(),
+        }
+    }
+}
+
+impl Default for QuickActionsConfig {
+    fn default() -> Self {
+        Self {
+            chips: default_chips(),
         }
     }
 }

@@ -10,7 +10,7 @@ use std::io::Cursor;
 use base64::Engine;
 use image::{ImageBuffer, Rgba};
 use windows::core::Interface;
-use windows::Win32::Foundation::{HMODULE, RECT};
+use windows::Win32::Foundation::{HMODULE, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
 };
@@ -21,14 +21,15 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
-    DXGI_OUTDUPL_FRAME_INFO,
+    CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1, IDXGIOutputDuplication,
+    IDXGIResource, DXGI_OUTDUPL_FRAME_INFO,
 };
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
-    SRCCOPY,
+    GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
@@ -41,6 +42,12 @@ const ACQUIRE_TIMEOUT_MS: u32 = 50;
 
 /// Smallest capture region accepted by [`capture_region`].
 const MIN_REGION_PX: u32 = 50;
+
+/// Reference DPI, at which one logical pixel is one physical pixel.
+const REFERENCE_DPI: f32 = 96.0;
+
+/// How many adapters and outputs are probed when looking for a monitor.
+const MAX_DISPLAY_INDICES: u32 = 16;
 
 /// A captured desktop frame in row-major RGBA8 order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +156,101 @@ pub struct VirtualScreen {
     pub height: u32,
 }
 
+/// Bounds and DPI scale of the monitor under the cursor.
+///
+/// The overlay covers one monitor at a time so a mixed-DPI desktop (100% next to
+/// 150%) keeps the window and the physical capture in the same coordinate space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MonitorBounds {
+    /// Left edge of the monitor in virtual-screen coordinates.
+    pub x: i32,
+    /// Top edge of the monitor in virtual-screen coordinates.
+    pub y: i32,
+    /// Width in physical pixels.
+    pub width: u32,
+    /// Height in physical pixels.
+    pub height: u32,
+    /// Effective DPI divided by 96; `1.0` at 100% scaling.
+    pub scale: f32,
+}
+
+impl MonitorBounds {
+    /// Returns the whole virtual desktop, used when no monitor can be resolved.
+    pub fn virtual_desktop() -> Self {
+        let screen = VirtualScreen::current();
+
+        Self {
+            x: screen.x,
+            y: screen.y,
+            width: screen.width,
+            height: screen.height,
+            scale: 1.0,
+        }
+    }
+
+    /// Returns whether `(x, y)` falls inside the monitor.
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.x
+            && x < self.x + self.width as i32
+            && y >= self.y
+            && y < self.y + self.height as i32
+    }
+}
+
+/// Returns the monitor that contains `(x, y)`, or the nearest one.
+pub fn monitor_at(x: i32, y: i32) -> Option<MonitorBounds> {
+    let point = POINT { x, y };
+
+    // SAFETY: both calls take a plain point/handle and write into a stack local;
+    // the monitor handle is only used to ask for its DPI.
+    unsafe {
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_invalid() {
+            return None;
+        }
+
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..MONITORINFO::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+
+        let rect = info.rcMonitor;
+        let width = u32::try_from(rect.right - rect.left).ok()?;
+        let height = u32::try_from(rect.bottom - rect.top).ok()?;
+        if width == 0 || height == 0 {
+            return None;
+        }
+
+        Some(MonitorBounds {
+            x: rect.left,
+            y: rect.top,
+            width,
+            height,
+            scale: monitor_scale(monitor),
+        })
+    }
+}
+
+/// Returns the effective DPI scale of `monitor`, clamped to a sane range.
+///
+/// The clamp keeps a driver that reports an absurd DPI from producing a window
+/// the user can never see.
+fn monitor_scale(monitor: HMONITOR) -> f32 {
+    let mut dpi_x = 96u32;
+    let mut dpi_y = 96u32;
+
+    // SAFETY: the handle came from MonitorFromPoint and both DPI outputs are stack
+    // locals; a failure simply leaves the 96 DPI default in place.
+    unsafe {
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+    }
+
+    (dpi_x as f32 / REFERENCE_DPI).clamp(1.0, 4.0)
+}
+
 /// Owns a D3D11 device, its immediate context, and the desktop duplication.
 pub struct DxgiCapturer {
     device: ID3D11Device,
@@ -173,6 +275,14 @@ impl DxgiCapturer {
     /// Returns `None` when neither driver can be created or no output can be
     /// duplicated, in which case the caller should use the GDI fallback.
     pub fn new() -> Option<Self> {
+        Self::for_point(None)
+    }
+
+    /// Creates a capturer bound to the output that contains `point`.
+    ///
+    /// Passing the cursor position is what makes a multi-monitor capture read the
+    /// monitor the user is looking at instead of always the primary adapter.
+    pub fn for_point(point: Option<POINT>) -> Option<Self> {
         let (device, context) = create_device(D3D_DRIVER_TYPE_HARDWARE)
             .or_else(|| create_device(D3D_DRIVER_TYPE_WARP))?;
 
@@ -180,8 +290,7 @@ impl DxgiCapturer {
         // interfaces that the runtime keeps alive through reference counting.
         let (output, output_rect) = unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-            let adapter = factory.EnumAdapters1(0).ok()?;
-            let output = adapter.EnumOutputs(0).ok()?;
+            let output = select_output(&factory, point)?;
             let rect = output.GetDesc().ok()?.DesktopCoordinates;
             (output, rect)
         };
@@ -377,6 +486,59 @@ impl Drop for MappedResource<'_> {
         // SAFETY: the resource was mapped by the same context and is unmapped once.
         unsafe { self.context.Unmap(self.resource, 0) };
     }
+}
+
+/// Finds the output whose desktop rectangle contains `point`.
+///
+/// Falls back to the first output of the first adapter so a stale cursor position
+/// still yields a capture instead of an error.
+fn select_output(factory: &IDXGIFactory1, point: Option<POINT>) -> Option<IDXGIOutput> {
+    if let Some(target) = point {
+        if let Some(output) = output_containing(factory, target) {
+            return Some(output);
+        }
+    }
+
+    // SAFETY: adapter and output enumeration return owned COM interfaces; a
+    // missing index is reported as an error and ends the search.
+    unsafe {
+        let adapter = factory.EnumAdapters1(0).ok()?;
+        adapter.EnumOutputs(0).ok()
+    }
+}
+
+/// Walks every adapter and output looking for the one that covers `point`.
+fn output_containing(factory: &IDXGIFactory1, point: POINT) -> Option<IDXGIOutput> {
+    for adapter_index in 0..MAX_DISPLAY_INDICES {
+        // SAFETY: enumeration writes only into COM out-parameters owned here, and
+        // `index` is bounded; an exhausted list returns an error.
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(adapter_index) }) else {
+            break;
+        };
+
+        for output_index in 0..MAX_DISPLAY_INDICES {
+            // SAFETY: same contract as the adapter enumeration above.
+            let Ok(output) = (unsafe { adapter.EnumOutputs(output_index) }) else {
+                break;
+            };
+
+            // SAFETY: the out-parameter is a stack local owned here.
+            let Ok(desc) = (unsafe { output.GetDesc() }) else {
+                continue;
+            };
+            let rect = desc.DesktopCoordinates;
+            let inside = point.x >= rect.left
+                && point.x < rect.right
+                && point.y >= rect.top
+                && point.y < rect.bottom;
+
+            if inside {
+                return Some(output);
+            }
+        }
+    }
+
+    None
 }
 
 /// Creates a D3D11 device and its immediate context for the given driver.
@@ -583,15 +745,42 @@ pub fn capture_screen_gdi(
 
 /// Captures the whole virtual screen, preferring desktop duplication.
 pub fn capture_full_screen() -> Option<CapturedFrame> {
+    let screen = VirtualScreen::current();
     if let Some(frame) = DxgiCapturer::new().and_then(|mut capturer| capturer.capture_frame()) {
         return Some(frame);
     }
 
     // Duplication is refused on hybrid GPUs, RDP, and virtual displays; GDI
     // BitBlt keeps the overlay working in those sessions instead of aborting.
-    eprintln!("[magic-cursor] DXGI duplication unavailable; falling back to GDI BitBlt");
-    let screen = VirtualScreen::current();
+    crate::logging::warn(format_args!(
+        "DXGI duplication unavailable; falling back to GDI BitBlt"
+    ));
     capture_screen_gdi(screen.x, screen.y, screen.width, screen.height)
+}
+
+/// Captures the monitor under `(x, y)`, returning its bounds even on failure.
+///
+/// The bounds are returned separately so the overlay can be placed on the same
+/// monitor with the same DPI scale, which is what keeps hotspot coordinates
+/// correct across mixed-scaling desktops.
+pub fn capture_monitor_at(x: i32, y: i32) -> (Option<CapturedFrame>, MonitorBounds) {
+    let bounds = monitor_at(x, y).unwrap_or_else(MonitorBounds::virtual_desktop);
+
+    let frame = DxgiCapturer::for_point(Some(POINT { x, y }))
+        .and_then(|mut capturer| capturer.capture_frame())
+        .and_then(|frame| frame.crop(bounds.x, bounds.y, bounds.width, bounds.height))
+        .or_else(|| {
+            // Duplication is refused on hybrid GPUs, RDP, and virtual displays, and
+            // a single duplication covers one output only, so GDI is the reliable
+            // path for the monitor rectangle.
+            crate::logging::warn(format_args!(
+                "DXGI duplication unavailable for the monitor at ({}, {}); using GDI BitBlt",
+                bounds.x, bounds.y
+            ));
+            capture_screen_gdi(bounds.x, bounds.y, bounds.width, bounds.height)
+        });
+
+    (frame, bounds)
 }
 
 /// Captures a region centered on `(center_x, center_y)`, clamped to the desktop.

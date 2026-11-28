@@ -5,6 +5,6 @@
 pub mod dxgi;
 
 pub use dxgi::{
-    capture_full_screen, capture_region, capture_screen_gdi, CapturedFrame, DxgiCapturer,
-    VirtualScreen,
+    capture_full_screen, capture_monitor_at, capture_region, capture_screen_gdi, monitor_at,
+    CapturedFrame, DxgiCapturer, MonitorBounds, VirtualScreen,
 };

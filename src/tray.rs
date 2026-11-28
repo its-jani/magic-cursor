@@ -31,6 +31,8 @@ pub const ID_TRAY_OPEN_FOLDER: usize = 1004;
 pub const ID_TRAY_EXIT: usize = 1005;
 /// Menu command id that opens the settings / API key window.
 pub const ID_TRAY_SETTINGS: usize = 1006;
+/// Menu command id that opens the diagnostic log file.
+pub const ID_TRAY_OPEN_LOG: usize = 1007;
 
 /// Identifier of the icon inside the message window, used by the shell callbacks.
 const ICON_UID: u32 = 1;
@@ -191,6 +193,7 @@ impl TrayIcon {
                 ID_TRAY_OPEN_FOLDER,
                 w!("📁 Open Config Folder"),
             );
+            let _ = AppendMenuW(menu.0, MF_STRING, ID_TRAY_OPEN_LOG, w!("🧾 Open Log File"));
             let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu.0, MF_STRING, ID_TRAY_EXIT, w!("❌ Exit MagicCursor"));
 
