@@ -92,6 +92,17 @@ fn build_payload(config: &ApiConfig, prompt: &str, context: &MultiSelectionConte
                     }
                 }));
             }
+            SelectedClip::Audio {
+                title, base64_wav, ..
+            } => {
+                parts.push(json!({ "text": format!("[Audio Clip #{number}: {title}]") }));
+                parts.push(json!({
+                    "inline_data": {
+                        "mime_type": "audio/wav",
+                        "data": base64_wav
+                    }
+                }));
+            }
         }
     }
 

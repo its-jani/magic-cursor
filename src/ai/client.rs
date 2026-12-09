@@ -22,7 +22,7 @@ pub const MAX_TRAY_CLIPS: usize = 10;
 const STREAM_CHANNEL_CAPACITY: usize = 64;
 
 /// One captured screenshot region or text block collected in the tray.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SelectedClip {
     /// Text copied from a detected UI element.
@@ -43,13 +43,24 @@ pub enum SelectedClip {
         /// Standard base64 encoding of the PNG bytes.
         base64_png: String,
     },
+    /// A recorded audio clip encoded as a 16 kHz mono WAV.
+    Audio {
+        /// Short label shown on the tray badge.
+        title: String,
+        /// Total duration in seconds.
+        duration_secs: f32,
+        /// Standard base64 encoding of the WAV bytes.
+        base64_wav: String,
+    },
 }
 
 impl SelectedClip {
     /// Returns the tray label of this clip.
     pub fn title(&self) -> &str {
         match self {
-            Self::Text { title, .. } | Self::Image { title, .. } => title,
+            Self::Text { title, .. } | Self::Image { title, .. } | Self::Audio { title, .. } => {
+                title
+            }
         }
     }
 
@@ -65,12 +76,17 @@ impl SelectedClip {
                 height,
                 ..
             } => format!("Image: {title} ({width}x{height} px)"),
+            Self::Audio {
+                title,
+                duration_secs,
+                ..
+            } => format!("Audio: {title} ({duration_secs:.1}s)"),
         }
     }
 }
 
 /// The clips and application context sent ahead of the user's prompt.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct MultiSelectionContext {
     /// Clips in the order they were added, at most [`MAX_TRAY_CLIPS`].
     pub items: Vec<SelectedClip>,

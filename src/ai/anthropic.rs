@@ -93,6 +93,16 @@ fn build_payload(config: &ApiConfig, prompt: &str, context: &MultiSelectionConte
                     }
                 }));
             }
+            SelectedClip::Audio {
+                title,
+                duration_secs,
+                ..
+            } => {
+                content_parts.push(json!({
+                    "type": "text",
+                    "text": format!("--- Audio Clip #{number} [{title} - {duration_secs:.1}s] ---\n[Audio attached for transcription and notes]")
+                }));
+            }
         }
     }
 

@@ -13,6 +13,7 @@
 #![windows_subsystem = "windows"]
 
 pub mod ai;
+pub mod audio;
 pub mod automation;
 pub mod capture;
 pub mod config;
@@ -23,6 +24,7 @@ pub mod single_instance;
 pub mod startup;
 pub mod tray;
 pub mod ui;
+pub mod updater;
 
 use std::path::Path;
 use std::sync::mpsc::{channel, Sender};

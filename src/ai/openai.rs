@@ -83,6 +83,16 @@ fn build_payload(config: &ApiConfig, prompt: &str, context: &MultiSelectionConte
                     "image_url": { "url": format!("data:image/png;base64,{base64_png}") }
                 }));
             }
+            SelectedClip::Audio {
+                title,
+                duration_secs,
+                ..
+            } => {
+                user_parts.push(json!({
+                    "type": "text",
+                    "text": format!("--- Audio Clip #{number} [{title} - {duration_secs:.1}s] ---\n[Audio attached for transcription and notes]")
+                }));
+            }
         }
     }
 
