@@ -19,7 +19,10 @@ use tokio::task::JoinHandle;
 use super::markdown;
 use super::theme;
 use crate::ai::{AiClient, MultiSelectionContext, SelectedClip, StreamChunk, MAX_TRAY_CLIPS};
-use crate::automation::{recognize_frame, recognize_png_base64, DetectedHotspot, OcrError};
+use crate::audio::{AudioRecorder, AudioRecorderHandle};
+use crate::automation::{
+    detect_actions, recognize_frame, recognize_png_base64, DetectedHotspot, LocalAction, OcrError,
+};
 use crate::capture::{CapturedFrame, MonitorBounds};
 use crate::config::{Config, QuickActionChip};
 use crate::history::{self, HistoryEntry};
@@ -176,6 +179,7 @@ struct PanelActions {
     copy_response: bool,
     copy_context: bool,
     copy_ocr: bool,
+    toggle_recording: bool,
     preset: Option<String>,
 }
 
@@ -243,6 +247,8 @@ pub struct OverlayApp {
     ocr_send_rx: Option<StdReceiver<Result<MultiSelectionContext, String>>>,
     pending_prompt: Option<String>,
 
+    audio_recorder: Option<AudioRecorderHandle>,
+
     history_entries: Vec<HistoryEntry>,
     show_history: bool,
 
@@ -297,6 +303,8 @@ impl OverlayApp {
             ocr_send_rx: None,
             pending_prompt: None,
 
+            audio_recorder: None,
+
             history_entries: Vec::new(),
             show_history: false,
 
@@ -321,6 +329,9 @@ impl OverlayApp {
         self.advance_spring(ctx);
         self.drain_stream(ctx);
         self.drain_ocr(ctx);
+        if self.audio_recorder.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
 
         if ctx.input(|input| input.key_pressed(Key::Escape)) {
             self.persist_draft();
@@ -1212,16 +1223,74 @@ impl OverlayApp {
                     .color(theme::TEXT_MUTED),
             );
 
-            if ui.small_button("📋 Copy Text (OCR)").clicked() {
+            if ui.small_button("Copy Text (OCR)").clicked() {
                 actions.copy_ocr = true;
             }
-            if ui.small_button("📋 Copy Clip").clicked() {
+            if ui.small_button("Copy Clip").clicked() {
                 actions.copy_context = true;
             }
-            if ui.small_button("➕ Add to Tray").clicked() {
+            if ui.small_button("Add to Tray").clicked() {
                 self.add_current_selection_to_tray();
             }
+
+            for action in self.local_actions() {
+                if ui.small_button(action.label()).clicked() {
+                    self.run_local_action(action);
+                }
+            }
         });
+    }
+
+    fn local_actions(&self) -> Vec<LocalAction> {
+        let mut sources: Vec<String> = Vec::new();
+        if let Some(hotspot) = self.selected_hotspot.and_then(|i| self.hotspots.get(i)) {
+            if !hotspot.name.trim().is_empty() {
+                sources.push(hotspot.name.clone());
+            }
+            sources.push(hotspot.summary());
+        }
+        for clip in &self.tray.items {
+            if let SelectedClip::Text { content, .. } = clip {
+                sources.push(content.clone());
+            }
+        }
+        let text = sources.join("\n");
+        detect_actions(&text)
+    }
+
+    fn run_local_action(&mut self, action: LocalAction) {
+        match action {
+            LocalAction::OpenLink { url } => {
+                match std::process::Command::new("cmd")
+                    .args(["/C", "start", "", &url])
+                    .spawn()
+                {
+                    Ok(_) => self.set_toast("Opened link"),
+                    Err(err) => self.set_toast(&format!("Could not open link: {err}")),
+                }
+            }
+            LocalAction::FormatAndCopy { formatted } => {
+                let copied = copy_text(&formatted);
+                self.report_copy(copied);
+                if copied {
+                    self.set_toast("Formatted and copied");
+                }
+            }
+            LocalAction::CopyAsCsv { csv } => {
+                let copied = copy_text(&csv);
+                self.report_copy(copied);
+                if copied {
+                    self.set_toast("Copied as CSV");
+                }
+            }
+            LocalAction::CopySumOrResult { result } => {
+                let copied = copy_text(&result);
+                self.report_copy(copied);
+                if copied {
+                    self.set_toast(&format!("Copied result: {result}"));
+                }
+            }
+        }
     }
 
     /// Returns the one-line description of what is currently selected.
@@ -1323,6 +1392,27 @@ impl OverlayApp {
                 actions.send = true;
             }
 
+            let record_label = if let Some(rec) = &self.audio_recorder {
+                format!(
+                    "⏹ Stop ({:.0}s) {}",
+                    rec.elapsed().as_secs_f32(),
+                    rec.waveform_glyph()
+                )
+            } else {
+                "🎙 Listen / Notetaker".to_string()
+            };
+            let record_color = if self.audio_recorder.is_some() {
+                Color32::from_rgb(239, 68, 68)
+            } else {
+                theme::ACCENT_CYAN
+            };
+            if ui
+                .button(RichText::new(record_label).color(record_color))
+                .clicked()
+            {
+                actions.toggle_recording = true;
+            }
+
             if !self.response_text.is_empty() {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("📋 Copy Response").clicked() {
@@ -1334,12 +1424,11 @@ impl OverlayApp {
 
         ui.checkbox(
             &mut self.ocr_only,
-            RichText::new("🔤 Send OCR text only (save tokens)")
+            RichText::new("Send OCR text only (save tokens)")
                 .font(FontId::proportional(11.5))
                 .color(theme::TEXT_MUTED),
         );
     }
-
     /// Draws the streaming markdown output area.
     fn render_response(&self, ui: &mut Ui) {
         if self.response_text.is_empty() && !self.is_streaming {
@@ -1484,6 +1573,10 @@ impl OverlayApp {
             self.start_ocr_copy();
         }
 
+        if actions.toggle_recording {
+            self.toggle_recording();
+        }
+
         if let Some(preset) = actions.preset.as_deref() {
             self.prompt_input = preset.to_string();
             self.send_query();
@@ -1505,6 +1598,38 @@ impl OverlayApp {
 
         if actions.copy_context {
             self.copy_selection_summary();
+        }
+    }
+
+    /// Starts or stops the WASAPI audio recorder and queues the transcript.
+    fn toggle_recording(&mut self) {
+        if let Some(handle) = self.audio_recorder.take() {
+            let elapsed = handle.elapsed().as_secs_f32();
+            self.set_toast("Transcribing audio...");
+            match handle.stop() {
+                Ok(clip) if !clip.wav_bytes.is_empty() => {
+                    self.tray.add(SelectedClip::Audio {
+                        title: format!("Audio {}s", clip.duration_secs),
+                        duration_secs: clip.duration_secs as f32,
+                        base64_wav: clip.base64_wav,
+                    });
+                    if self.prompt_input.trim().is_empty() {
+                        self.prompt_input = "Summarize this audio into clear notes, bullet points, and action items.".to_string();
+                    }
+                    self.send_query();
+                }
+                Ok(_) => self.set_toast(&format!("No audio captured ({elapsed:.0}s)")),
+                Err(err) => self.set_toast(&format!("Audio capture failed: {err}")),
+            }
+            return;
+        }
+
+        match AudioRecorder::new().start() {
+            Ok(handle) => {
+                self.audio_recorder = Some(handle);
+                self.set_toast("Listening... click Stop when done");
+            }
+            Err(err) => self.set_toast(&format!("Could not start audio capture: {err}")),
         }
     }
 }
@@ -1670,7 +1795,9 @@ fn ocr_context(items: Vec<SelectedClip>) -> Result<Vec<SelectedClip>, String> {
                     }
                 }
             }
-            other @ SelectedClip::Text { .. } => converted.push(other),
+            other @ (SelectedClip::Text { .. } | SelectedClip::Audio { .. }) => {
+                converted.push(other);
+            }
         }
     }
 
@@ -1686,6 +1813,7 @@ fn tray_badge(ui: &mut Ui, clip: &SelectedClip) -> bool {
     let glyph = match clip {
         SelectedClip::Text { .. } => "📝",
         SelectedClip::Image { .. } => "🖼",
+        SelectedClip::Audio { .. } => "🎙",
     };
     let title: String = clip.title().chars().take(TRAY_TITLE_CHARS).collect();
     let title = if title.chars().count() < clip.title().chars().count() {
