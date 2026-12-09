@@ -1,0 +1,21 @@
+{
+  "version": "1.3.0",
+  "description": "Ultra-lightweight Windows screen-aware AI overlay (Magic Pointer clone) in Rust",
+  "homepage": "https://github.com/its-jani/magic-cursor",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/its-jani/magic-cursor/releases/download/v1.3.0/magic-cursor.exe",
+      "hash": "REPLACE_WITH_SHA256"
+    }
+  },
+  "bin": "magic-cursor.exe",
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/its-jani/magic-cursor/releases/download/v$version/magic-cursor.exe"
+      }
+    }
+  }
+}

@@ -27,6 +27,11 @@ function getAppDataDir() {
   return path.join(appData, 'MagicCursor');
 }
 
+function getDurableInstallPath() {
+  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  return path.join(localAppData, 'Programs', 'MagicCursor', 'magic-cursor.exe');
+}
+
 function getConfigPath() {
   return path.join(getAppDataDir(), 'config.toml');
 }
@@ -40,6 +45,10 @@ function getBinaryPath() {
   const localDev = path.join(__dirname, '..', 'target', 'debug', 'magic-cursor.exe');
   if (fs.existsSync(localDev)) {
     return localDev;
+  }
+  const durableBin = getDurableInstallPath();
+  if (fs.existsSync(durableBin)) {
+    return durableBin;
   }
   const appDataBin = path.join(getAppDataDir(), 'bin', 'magic-cursor.exe');
   if (fs.existsSync(appDataBin)) {
@@ -149,6 +158,19 @@ dark_mode = true
     console.log('\n\x1b[32m✔ Build complete!\x1b[0m');
   } catch (err) {
     console.warn('\x1b[31mNotice: Cargo build returned non-zero. If pre-built binary is present, continuing.\x1b[0m');
+  }
+
+  // Copy binary to durable path (%LOCALAPPDATA%\Programs\MagicCursor\magic-cursor.exe)
+  try {
+    const builtBinary = getBinaryPath();
+    const durablePath = getDurableInstallPath();
+    if (fs.existsSync(builtBinary) && builtBinary !== durablePath) {
+      fs.mkdirSync(path.dirname(durablePath), { recursive: true });
+      fs.copyFileSync(builtBinary, durablePath);
+      console.log(`\x1b[32m✔ Installed durable executable to:\x1b[0m ${durablePath}`);
+    }
+  } catch (err) {
+    console.warn(`\x1b[33mNotice: Could not copy to durable install path: ${err.message}\x1b[0m`);
   }
 
   console.log('\n\x1b[1m\x1b[36m🎉 magic-cursor is ready!\x1b[0m');

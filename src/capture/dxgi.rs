@@ -78,34 +78,50 @@ impl CapturedFrame {
 
     /// Crops a sub-region given in virtual-screen coordinates.
     ///
-    /// Returns `None` when the region is empty, starts outside the frame, or
-    /// extends past its bottom-right corner, and never panics on a bad rectangle.
+    /// Handles negative origins on multi-monitor setups (where secondary monitors
+    /// sit to the left of or above the primary display). Coordinates are
+    /// normalized against `self.x` and `self.y` and clamped safely within the
+    /// captured pixel buffer `(0..self.width, 0..self.height)`.
     pub fn crop(&self, crop_x: i32, crop_y: i32, crop_w: u32, crop_h: u32) -> Option<Self> {
-        if crop_w == 0 || crop_h == 0 {
+        if crop_w == 0 || crop_h == 0 || self.width == 0 || self.height == 0 {
             return None;
         }
 
-        let rel_x = u32::try_from(crop_x.checked_sub(self.x)?).ok()?;
-        let rel_y = u32::try_from(crop_y.checked_sub(self.y)?).ok()?;
+        let frame_right = self.x.checked_add_unsigned(self.width)?;
+        let frame_bottom = self.y.checked_add_unsigned(self.height)?;
 
-        if rel_x.checked_add(crop_w)? > self.width || rel_y.checked_add(crop_h)? > self.height {
+        let crop_right = crop_x.checked_add_unsigned(crop_w)?;
+        let crop_bottom = crop_y.checked_add_unsigned(crop_h)?;
+
+        let inter_left = crop_x.max(self.x);
+        let inter_top = crop_y.max(self.y);
+        let inter_right = crop_right.min(frame_right);
+        let inter_bottom = crop_bottom.min(frame_bottom);
+
+        if inter_left >= inter_right || inter_top >= inter_bottom {
             return None;
         }
 
-        let row_bytes = (crop_w as usize) * BYTES_PER_PIXEL;
-        let mut raw_rgba = Vec::with_capacity(row_bytes * (crop_h as usize));
+        let clamped_w = (inter_right - inter_left) as u32;
+        let clamped_h = (inter_bottom - inter_top) as u32;
 
-        for row in rel_y..(rel_y + crop_h) {
-            let start = (row as usize * self.width as usize + rel_x as usize) * BYTES_PER_PIXEL;
+        let rel_x = (inter_left - self.x) as usize;
+        let rel_y = (inter_top - self.y) as usize;
+
+        let row_bytes = clamped_w as usize * BYTES_PER_PIXEL;
+        let mut raw_rgba = Vec::with_capacity(row_bytes * clamped_h as usize);
+
+        for row in rel_y..(rel_y + clamped_h as usize) {
+            let start = (row * self.width as usize + rel_x) * BYTES_PER_PIXEL;
             let row_slice = self.raw_rgba.get(start..start.checked_add(row_bytes)?)?;
             raw_rgba.extend_from_slice(row_slice);
         }
 
         Some(Self {
-            x: crop_x,
-            y: crop_y,
-            width: crop_w,
-            height: crop_h,
+            x: inter_left,
+            y: inter_top,
+            width: clamped_w,
+            height: clamped_h,
             raw_rgba,
         })
     }
@@ -845,17 +861,48 @@ mod tests {
 
         assert!(frame.crop(-100, -50, 0, 4).is_none(), "zero width");
         assert!(
-            frame.crop(-101, -50, 2, 2).is_none(),
-            "starts left of the frame"
+            frame.crop(-150, -50, 2, 2).is_none(),
+            "completely left of the frame"
         );
         assert!(
-            frame.crop(-100, -50, 9, 2).is_none(),
-            "wider than the frame"
+            frame.crop(-100, -100, 2, 2).is_none(),
+            "completely above the frame"
         );
         assert!(
-            frame.crop(-100, -50, 8, 7).is_none(),
-            "taller than the frame"
+            frame.crop(-90, -50, 2, 2).is_none(),
+            "completely right of the frame"
         );
+    }
+
+    #[test]
+    fn crop_handles_negative_monitor_origins() {
+        // Simulates a 1920x1080 monitor positioned to the left and above primary display (x: -1920, y: -1080)
+        let frame = CapturedFrame::new(
+            -1920,
+            -1080,
+            1920,
+            1080,
+            vec![128u8; 1920 * 1080 * BYTES_PER_PIXEL],
+        );
+
+        // Crop within the negative coordinate space
+        let crop = frame
+            .crop(-1500, -800, 300, 200)
+            .expect("crop in negative monitor space must succeed");
+        assert_eq!(crop.x, -1500);
+        assert_eq!(crop.y, -800);
+        assert_eq!(crop.width, 300);
+        assert_eq!(crop.height, 200);
+
+        // Crop that starts slightly left of the monitor edge clamps safely
+        let edge_crop = frame
+            .crop(-1950, -800, 100, 100)
+            .expect("edge crop partially overlapping negative origin must clamp");
+        assert_eq!(edge_crop.x, -1920);
+        assert_eq!(edge_crop.width, 70); // 100 - 30 offscreen
+
+        // Crop completely outside returns None
+        assert!(frame.crop(-3000, -800, 100, 100).is_none());
     }
 
     #[test]

@@ -149,7 +149,6 @@ impl SettingsApp {
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             return true;
         }
-
         let card = ctx.screen_rect().shrink(CARD_MARGIN);
 
         egui::CentralPanel::default()
@@ -299,6 +298,30 @@ impl SettingsApp {
                 if let Err(message) = reveal(&path) {
                     self.status = Some(message);
                 }
+            }
+            if ui.button("? Check for Updates").clicked() {
+                self.status = Some("Checking for updates in background...".to_string());
+                std::thread::Builder::new()
+                    .name("magic-cursor-update".to_string())
+                    .spawn(move || {
+                        let status = crate::updater::check_for_updates();
+                        match status {
+                            crate::updater::UpdateStatus::UpToDate { current } => {
+                                crate::logging::info(format_args!("updater: up to date (v{current})"));
+                            }
+                            crate::updater::UpdateStatus::UpdateAvailable { current, latest, asset_url } => {
+                                crate::logging::info(format_args!("updater: v{latest} available (current v{current}), downloading"));
+                                match crate::updater::download_and_install(&asset_url) {
+                                    Ok(path) => crate::logging::info(format_args!("updater: installed to {}", path.display())),
+                                    Err(err) => crate::logging::error(format_args!("updater: {err}")),
+                                }
+                            }
+                            crate::updater::UpdateStatus::Error(err) => {
+                                crate::logging::error(format_args!("updater: {err}"));
+                            }
+                        }
+                    })
+                    .ok();
             }
         });
 

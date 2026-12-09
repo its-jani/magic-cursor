@@ -6,6 +6,7 @@
 //! moved the exe) reads as disabled, and enabling again rewrites it.
 
 use std::fmt;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -43,13 +44,24 @@ impl fmt::Display for StartupError {
 
 impl std::error::Error for StartupError {}
 
-/// Returns whether this exact executable is registered to start with Windows.
+/// Returns whether this exact executable (or its durable install) is registered to start with Windows.
 pub fn is_enabled() -> bool {
-    let Ok(expected) = current_command() else {
+    let Some(stored) = read_run_value() else {
         return false;
     };
 
-    read_run_value().is_some_and(|stored| same_command(&stored, &expected))
+    let durable = quote_path(&durable_exe_path());
+    if same_command(&stored, &durable) {
+        return true;
+    }
+
+    if let Ok(current) = std::env::current_exe() {
+        if same_command(&stored, &quote_path(&current)) {
+            return true;
+        }
+    }
+
+    false
 }
 
 /// Adds or removes the Run entry for the current executable.
@@ -62,9 +74,55 @@ pub fn set_enabled(enabled: bool) -> Result<(), StartupError> {
     }
 }
 
+/// Returns the stable destination in `%LOCALAPPDATA%\Programs\MagicCursor\magic-cursor.exe`.
+pub fn durable_exe_path() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from(r"C:\Users\Default\AppData\Local"))
+        .join("Programs")
+        .join("MagicCursor")
+        .join("magic-cursor.exe")
+}
+
+/// Returns whether `path` points inside a temporary or npm cache folder.
+pub fn is_ephemeral_path(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_lowercase();
+    lower.contains("_npx")
+        || lower.contains("npm-cache")
+        || lower.contains(r"\temp\")
+        || lower.contains(r"\tmp\")
+        || path.starts_with(std::env::temp_dir())
+}
+
+/// Ensures the binary is installed in a permanent user folder when running from a temp path.
+pub fn ensure_durable_exe() -> Result<PathBuf, StartupError> {
+    let current = std::env::current_exe().map_err(StartupError::Executable)?;
+    if !is_ephemeral_path(&current) {
+        return Ok(current);
+    }
+
+    let target = durable_exe_path();
+    if let Some(parent) = target.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    if let Err(err) = fs::copy(&current, &target) {
+        crate::logging::warn(format_args!(
+            "could not copy ephemeral binary to durable path {}: {err}",
+            target.display()
+        ));
+        return Ok(current);
+    }
+
+    crate::logging::info(format_args!(
+        "copied ephemeral binary to durable path: {}",
+        target.display()
+    ));
+    Ok(target)
+}
+
 /// Returns the quoted command line Windows should launch.
 fn current_command() -> Result<String, StartupError> {
-    let executable = std::env::current_exe().map_err(StartupError::Executable)?;
+    let executable = ensure_durable_exe()?;
     Ok(quote_path(&executable))
 }
 
@@ -272,5 +330,28 @@ mod tests {
     fn run_key_lives_under_current_user() {
         assert!(!RUN_KEY_PATH.starts_with('\\'), "relative subkey");
         assert_eq!(RUN_VALUE_NAME, "MagicCursor");
+    }
+
+    #[test]
+    fn ephemeral_paths_are_recognized() {
+        assert!(is_ephemeral_path(Path::new(
+            r"C:\Users\User\AppData\Local\npm-cache\_npx\12345\magic-cursor.exe"
+        )));
+        assert!(is_ephemeral_path(Path::new(
+            r"C:\Users\User\AppData\Local\Temp\magic-cursor.exe"
+        )));
+        assert!(!is_ephemeral_path(Path::new(
+            r"C:\Users\User\AppData\Local\Programs\MagicCursor\magic-cursor.exe"
+        )));
+        assert!(!is_ephemeral_path(Path::new(r"C:\Tools\magic-cursor.exe")));
+    }
+
+    #[test]
+    fn durable_path_is_under_local_appdata_programs() {
+        let path = durable_exe_path();
+        let path_str = path.to_string_lossy();
+        assert!(path_str.contains("Programs"));
+        assert!(path_str.contains("MagicCursor"));
+        assert!(path_str.ends_with("magic-cursor.exe"));
     }
 }
