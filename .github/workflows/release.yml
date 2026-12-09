@@ -63,7 +63,6 @@ jobs:
   publish-npm:
     name: Publish to npm
     needs: build-and-release
-    if: ${{ secrets.NPM_TOKEN != '' }}
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -82,6 +81,12 @@ jobs:
           path: target/release
 
       - name: Publish to npm
-        run: npm publish --access public
+        shell: pwsh
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:NODE_AUTH_TOKEN)) {
+            Write-Host "NPM_TOKEN secret not configured; skipping automated npm publish."
+            exit 0
+          }
+          npm publish --access public
