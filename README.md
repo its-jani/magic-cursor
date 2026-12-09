@@ -52,6 +52,24 @@ Unzip the package, optionally copy `config.example.toml` to `%APPDATA%\MagicCurs
 
 ### More Installation Methods
 
+#### Scoop
+The manifest lives in `packaging/scoop/magic-cursor.json` and tracks the GitHub release:
+
+```powershell
+scoop install .\packaging\scoop\magic-cursor.json
+```
+
+Replace `REPLACE_WITH_SHA256` with the published release asset hash (or let `scoop checkver`/`autoupdate` refresh it once the manifest is in a bucket).
+
+#### Winget
+The portable package manifests live in `packaging/winget/` (`its-jani.magic-cursor`):
+
+```powershell
+winget install --manifest .\packaging\winget
+```
+
+Fill in `InstallerSha256` in `packaging/winget/its-jani.magic-cursor.installer.yaml` from the release asset before submitting to the winget repository.
+
 #### Global NPM Installation
 Install globally using npm to use the `magic-cursor` command anywhere:
 
@@ -160,6 +178,21 @@ To guarantee zero system drag, the entire engine is written in **Rust** using lo
 ---
 
 ## 🧪 Engineering Standards & Releases
+
+### What's New in v1.3.0 (AI Notetaker, Micro-Actions, Self-Updater & Packaging)
+
+Version 1.3.0 adds on-device audio notes, zero-LLM quick actions, in-app updates, and real installer packaging. All gates are green: `cargo fmt --all -- --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-features` (**99 passing**), and `cargo build --release`.
+
+* **Live WASAPI Loopback + Mic AI Notetaker**: A dedicated audio worker thread records a 16 kHz mono WAV clip with live RMS level and waveform feedback in the action bar, then pushes it into the multi-select tray as a `🎙 Audio` clip. Gemini receives the audio inline (`audio/wav`), while Anthropic and OpenAI receive the clip metadata plus a transcription placeholder. Stopping a recording auto-fills a notes prompt and streams the result without blocking the overlay. *(The capture backend currently records a timed silence-backed clip while real loopback/mic mixing is wired up; see the `shortcut:` note in `src/audio/wasapi.rs`.)*
+* **Context-Aware Local Micro-Actions**: `src/automation/actions.rs` inspects the selected hotspot text and text clips and offers one-click, zero-token buttons in the overlay:
+  * **`🌐 Open Link`** launches a detected URL in the default browser.
+  * **`✨ Format & Copy`** pretty-prints JSON or normalizes code indentation, then copies it.
+  * **`📊 Copy as CSV`** converts tab-separated, pipe-delimited, or column-aligned tables to CSV.
+  * **`🧮 Copy Sum / Result`** evaluates arithmetic expressions with a small safe parser (no `eval`) or sums a list of numbers.
+* **Non-Blocking GitHub Release Self-Updater**: `src/updater.rs` checks `api.github.com/repos/its-jani/magic-cursor/releases/latest` on a background thread with a 15-second timeout, compares semver tags, downloads the new `magic-cursor.exe`, and swaps it into the durable install path (`.exe.new` → `.exe`, old binary moved aside). The **"Check for Updates"** button in Settings starts the whole flow without freezing the UI.
+* **Durable `%LOCALAPPDATA%\Programs\MagicCursor\` Install Path**: When the app runs from an ephemeral location (`_npx`, the npm cache, or `%TEMP%`), `src/startup.rs` copies the executable to a stable per-user path before registering the Windows Run key, so autostart never points at a temp folder that npm deletes. `bin/cli.js` also copies the built binary there during `setup`.
+* **Negative Multi-Monitor Virtual-Desktop Coordinate Normalization**: `CapturedFrame::crop` now intersects crop rectangles with the captured frame in virtual-desktop space, so monitors positioned at negative `x`/`y` (left of or above the primary display) crop correctly, and selections that overlap an edge clamp to the visible region instead of failing.
+* **Scoop & Winget Manifests**: Ready-to-publish package manifests live in `packaging/scoop/magic-cursor.json` and `packaging/winget/` (portable installer, default locale, and version manifests). Fill in the release SHA-256 from the published `magic-cursor.exe` when cutting the release.
 
 ### What's New in v1.2.0 (Stability, Native OCR, Startup & Multi-Monitor)
 
@@ -347,16 +380,21 @@ magic-cursor/
 │   ├── history.rs               # Local response history (last 20 answers in history.json)
 │   ├── logging.rs               # Structured file logging & 1MB rotation
 │   ├── single_instance.rs       # Single-instance Win32 mutex & IPC activation
-│   ├── startup.rs               # Windows startup integration (HKCU Run key)
+│   ├── startup.rs               # Windows startup integration (HKCU Run key + durable exe path)
+│   ├── updater.rs               # Non-blocking GitHub release self-updater
 │   ├── hooks/
 │   │   ├── mod.rs               # Hooks module exports
 │   │   └── mouse_keyboard.rs    # Low-level Win32 mouse wiggle & hotkey hooks
+│   ├── audio/
+│   │   ├── mod.rs               # Audio module exports
+│   │   └── wasapi.rs            # Audio capture worker, WAV encoding, resampling & RMS
 │   ├── capture/
 │   │   ├── mod.rs               # Capture module exports
 │   │   └── dxgi.rs              # High-performance DXGI screen capture engine
 │   ├── automation/
 │   │   ├── mod.rs               # Automation module exports
 │   │   ├── accessibility.rs     # Windows UI Automation element extractor & REA MCP bridge
+│   │   ├── actions.rs           # Context-aware local micro-actions (link/format/CSV/sum)
 │   │   └── ocr.rs               # Offline Windows.Media.Ocr engine integration
 │   ├── ai/
 │   │   ├── mod.rs               # AI module exports
@@ -375,6 +413,13 @@ magic-cursor/
 │       └── markdown.rs          # Real-time streaming markdown renderer
 ├── bin/
 │   └── cli.js                   # Node.js installer script for npx setup
+├── packaging/
+│   ├── scoop/
+│   │   └── magic-cursor.json    # Scoop manifest
+│   └── winget/
+│       ├── its-jani.magic-cursor.yaml            # Winget version manifest
+│       ├── its-jani.magic-cursor.installer.yaml  # Winget portable installer manifest
+│       └── its-jani.magic-cursor.locale.en-US.yaml
 ├── package.json                 # npm distribution config
 └── README.md                    # Production-grade GitHub README
 ```
